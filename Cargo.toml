@@ -26,6 +26,8 @@ log = ["dep:log", "defmt-or-log/log"]
 defmt = ["dep:defmt", "defmt-or-log/defmt"]
 # `AsyncDevice` / `AsyncSender` / `AsyncReceiver` over `embedded-io-async`
 async = ["dep:embedded-io-async"]
+# Generate the zencan object dictionary used by `examples/zencan_slave.rs`
+zencan-example = ["dep:zencan-build"]
 
 [dev-dependencies]
 tokio = { version = "1", features = [
@@ -39,6 +41,15 @@ tokio = { version = "1", features = [
 tokio-serial = "5.4"
 embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
 env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+# zencan CANopen: node (slave) and bus manager (master)
+zencan-node = "0.0.5"
+zencan-client = "0.0.5"
+
+[build-dependencies]
+# Optional: only enabled by the `zencan-example` feature to generate the
+# object dictionary for `examples/zencan_slave.rs`.
+zencan-build = { version = "0.0.5", optional = true }
 
 [[example]]
 name = "tokio_serial_client"
@@ -55,6 +66,14 @@ required-features = ["async", "log"]
 [[example]]
 name = "tokio_serial_step_motor_ctrl"
 required-features = ["async", "log"]
+
+[[example]]
+name = "zencan_master"
+required-features = ["async", "log"]
+
+[[example]]
+name = "zencan_slave"
+required-features = ["async", "log", "zencan-example"]
 
 [lib]
 name = "usb_can"

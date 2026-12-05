@@ -20,7 +20,7 @@ mod split;
 #[cfg(feature = "async")]
 pub use split::{AsyncReceiver, AsyncSender};
 
-use crate::device::codec::Codec;
+use crate::codec::Codec;
 use crate::frame::CanFrame;
 
 const RX_BUFFER_SIZE: usize = 1024;

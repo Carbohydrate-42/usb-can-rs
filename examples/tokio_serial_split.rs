@@ -1,21 +1,28 @@
 use std::time::Duration;
-use tokio_serial::SerialPortBuilderExt;
-use usb_can::device::codec::waveshare_usb_can_a::{self, WaveshareUsbCanA};
-use usb_can::device::{AsyncReceiver, AsyncSender};
+use usb_can::codec::waveshare_usb_can_a::{self, WaveshareUsbCanA};
+use usb_can::transport::{AsyncReceiver, AsyncSender};
 use usb_can::{CanFrame, Frame, StandardId};
 
 use embedded_io_adapters::tokio_1::FromTokio;
+
+mod common;
+use common::SerialArgs;
+
+use clap::Parser as _;
+
+#[derive(clap::Parser)]
+#[command(about = "Send from a spawned task while receiving frames")]
+struct Args {
+    #[command(flatten)]
+    serial: SerialArgs,
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug")).init();
 
-    // The serial port is opened by the caller
-    let serial = tokio_serial::new("COM4", 2_000_000)
-        .data_bits(tokio_serial::DataBits::Eight)
-        .stop_bits(tokio_serial::StopBits::Two)
-        .parity(tokio_serial::Parity::None)
-        .open_native_async()?;
+    let args = Args::parse();
+    let serial = args.serial.open()?;
 
     let config = waveshare_usb_can_a::Config {
         can_speed: waveshare_usb_can_a::CanSpeed::Bps1000000,

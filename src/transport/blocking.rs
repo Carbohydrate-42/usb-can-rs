@@ -1,7 +1,7 @@
 //! Blocking transport.
 
 use super::{try_parse, RxBuffer, MAX_CONFIG_SIZE, MAX_FRAME_SIZE};
-use crate::device::codec::Codec;
+use crate::codec::Codec;
 use crate::error::Error;
 use crate::frame::CanFrame;
 use embedded_can::Frame;

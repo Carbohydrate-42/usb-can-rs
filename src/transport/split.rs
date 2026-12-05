@@ -2,7 +2,7 @@
 
 use super::asynchronous::write_frame;
 use super::{try_parse, RxBuffer, MAX_CONFIG_SIZE};
-use crate::device::codec::Codec;
+use crate::codec::Codec;
 use crate::error::Error;
 use crate::frame::CanFrame;
 use defmt_or_log::trace;

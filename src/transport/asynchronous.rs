@@ -1,7 +1,7 @@
 //! Async transport over a single full-duplex `embedded-io-async` stream.
 
 use super::{try_parse, RxBuffer, MAX_CONFIG_SIZE, MAX_FRAME_SIZE};
-use crate::device::codec::Codec;
+use crate::codec::Codec;
 use crate::error::Error;
 use crate::frame::CanFrame;
 use defmt_or_log::trace;

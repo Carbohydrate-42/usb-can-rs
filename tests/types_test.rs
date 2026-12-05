@@ -1,10 +1,13 @@
 //! Type tests
 
-use usb_can::device::waveshare_usb_can_a::{CanMode, CanSpeed};
+use usb_can::codec::waveshare_usb_can_a::{CanMode, CanSpeed};
 
 #[test]
 fn test_can_speed_try_from() {
-    assert_eq!(CanSpeed::try_from(1000000u32).unwrap(), CanSpeed::Bps1000000);
+    assert_eq!(
+        CanSpeed::try_from(1000000u32).unwrap(),
+        CanSpeed::Bps1000000
+    );
     assert_eq!(CanSpeed::try_from(500000u32).unwrap(), CanSpeed::Bps500000);
     assert_eq!(CanSpeed::try_from(250000u32).unwrap(), CanSpeed::Bps250000);
     assert_eq!(CanSpeed::try_from(125000u32).unwrap(), CanSpeed::Bps125000);

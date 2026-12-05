@@ -1,9 +1,9 @@
 //! Waveshare USB-CAN-A wire format tests.
 
-use usb_can::device::codec::waveshare_usb_can_a::{
+use usb_can::codec::waveshare_usb_can_a::{
     CanMode, CanSpeed, Config, ParseOutcome, WaveshareUsbCanA, DATA_FRAME_MAX_SIZE,
 };
-use usb_can::device::Codec;
+use usb_can::Codec;
 use usb_can::{CanFrame, ExtendedId, Frame, Id, StandardId};
 
 fn build_data_frame(id: Id, data: &[u8], rtr: bool) -> Result<Vec<u8>, usb_can::Error> {

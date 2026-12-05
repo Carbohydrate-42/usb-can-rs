@@ -1,7 +1,7 @@
 //! Wire codecs: encoding CAN frames and configuration into bytes, and decoding
 //! received bytes back into frames.
 //!
-//! Codecs perform no I/O. [`crate::device::transport`] combines a codec with an
+//! Codecs perform no I/O. [`crate::transport`] combines a codec with an
 //! `embedded-io` stream.
 
 use crate::error::Error;
@@ -21,7 +21,7 @@ pub trait Codec {
     /// Encode the adapter configuration (bitrate, mode, filters, ...).
     ///
     /// Returns the number of bytes written to `out`. Transports pass a
-    /// [`MAX_CONFIG_SIZE`](crate::device::transport::MAX_CONFIG_SIZE) scratch
+    /// [`MAX_CONFIG_SIZE`](crate::transport::MAX_CONFIG_SIZE) scratch
     /// buffer; implementations that need more must return
     /// [`Error::BufferTooSmall`].
     fn encode_config(&self, config: &Self::Config, out: &mut [u8]) -> Result<usize, Error>;
@@ -30,7 +30,7 @@ pub trait Codec {
     ///
     /// Any [`embedded_can::Frame`] is accepted; its `dlc()` is authoritative,
     /// and remote frames carry no payload. Transports pass a
-    /// [`MAX_FRAME_SIZE`](crate::device::transport::MAX_FRAME_SIZE) scratch
+    /// [`MAX_FRAME_SIZE`](crate::transport::MAX_FRAME_SIZE) scratch
     /// buffer; implementations that need more must return
     /// [`Error::BufferTooSmall`].
     fn encode_frame(&self, frame: &impl Frame, out: &mut [u8]) -> Result<usize, Error>;

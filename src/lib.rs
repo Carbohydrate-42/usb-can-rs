@@ -1,23 +1,28 @@
 //! USB-CAN adapter driver.
 //!
 //! The core is `no_std` compatible and allocation-free. Everything is built
-//! around [`embedded_can`] for CAN and [`embedded_io`] for transports:
+//! around [`embedded_can`] for CAN and [`embedded_io`] for transports.
 //!
-//! - [`device::BlockingDevice`] takes any blocking [`embedded_io::Read`] +
-//!   [`embedded_io::Write`] transport and implements
+//! The crate is split into two layers:
+//!
+//! - [`codec`] — encoding: the [`Codec`] trait (configuration + frame
+//!   encoding, frame decoding) and the Waveshare USB-CAN-A implementation
+//!   ([`codec::waveshare_usb_can_a`]). Codecs do no I/O.
+//! - [`transport`] — blocking, async, and split devices over `embedded-io` /
+//!   `embedded-io-async`. Every transport is generic over any [`Codec`].
+//!
+//! Transport types:
+//!
+//! - [`BlockingDevice`] takes any blocking [`embedded_io::Read`] +
+//!   [`embedded_io::Write`] stream and implements
 //!   [`embedded_can::blocking::Can`]
 //! - with the `async` feature, `AsyncDevice` (and the
 //!   `AsyncSender` / `AsyncReceiver` halves) take any
-//!   `embedded_io_async::Read` / `embedded_io_async::Write` transport
+//!   `embedded_io_async::Read` / `embedded_io_async::Write` stream
 //!
-//! The two crates are re-exported as [`embedded_io`] and `embedded_io_async`,
-//! so transport adapters can be written without adding direct dependencies.
-//!
-//! - [`device::codec`] — encoding: the [`device::Codec`] trait and the
-//!   Waveshare USB-CAN-A implementation
-//!   ([`device::codec::waveshare_usb_can_a`])
-//! - [`device::transport`] — blocking / async / split transports
-//! - [`CanFrame`] — the owned frame type returned by devices
+//! The two IO crates are re-exported as [`embedded_io`] and
+//! `embedded_io_async`, so transport adapters can be written without adding
+//! direct dependencies.
 //!
 //! Logging backend is selectable via `log` or `defmt` features (mutually
 //! exclusive; enabling both is a compile error; neither = no logs). The
@@ -28,7 +33,8 @@
 mod error;
 mod frame;
 
-pub mod device;
+pub mod codec;
+pub mod transport;
 
 // Re-export the transport crates so adapters don't need a direct dependency.
 pub use embedded_io;
@@ -39,8 +45,9 @@ pub use embedded_io_async;
 pub use embedded_can::{ExtendedId, Frame, Id, StandardId};
 
 // Re-export our types
-#[cfg(feature = "async")]
-pub use device::{AsyncDevice, AsyncReceiver, AsyncSender};
-pub use device::{BlockingDevice, Codec};
+pub use codec::Codec;
 pub use error::Error;
 pub use frame::CanFrame;
+pub use transport::BlockingDevice;
+#[cfg(feature = "async")]
+pub use transport::{AsyncDevice, AsyncReceiver, AsyncSender};

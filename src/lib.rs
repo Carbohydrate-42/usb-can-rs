@@ -1,30 +1,46 @@
-//! USB-CAN-A adapter driver.
+//! USB-CAN adapter driver.
 //!
-//! The core is `no_std` compatible and allocation-free. The wire protocol is
-//! abstracted behind [`protocol::Protocol`]; the USB-CAN-A binary protocol
-//! ([`protocol::waveshare_usb_can_a::WaveshareUsbCanA`]) is one implementation of it.
-//! I/O lives in [`adapters`] (device backends) and [`interfaces`] (foreign
-//! CAN ecosystem interfaces):
+//! The core is `no_std` compatible and allocation-free. Everything is built
+//! around [`embedded_can`] for CAN and [`embedded_io`] for transports:
 //!
-//! - `tokio-serial` (std): [`adapters::tokio_serial`] — async serial transport
-//! - `zencan` (extension): [`interfaces::zencan_tokio_serial`] — zencan `BusManager` adaptor
+//! - [`device::BlockingDevice`] takes any blocking [`embedded_io::Read`] +
+//!   [`embedded_io::Write`] transport and implements
+//!   [`embedded_can::blocking::Can`]
+//! - with the `async` feature, `AsyncDevice` (and the
+//!   `AsyncSender` / `AsyncReceiver` halves) take any
+//!   `embedded_io_async::Read` / `embedded_io_async::Write` transport
+//!
+//! The two crates are re-exported as [`embedded_io`] and `embedded_io_async`,
+//! so transport adapters can be written without adding direct dependencies.
+//!
+//! - [`device::codec`] — encoding: the [`device::Codec`] trait and the
+//!   Waveshare USB-CAN-A implementation
+//!   ([`device::codec::waveshare_usb_can_a`])
+//! - [`device::transport`] — blocking / async / split transports
+//! - [`CanFrame`] — the owned frame type returned by devices
 //!
 //! Logging backend is selectable via `log` or `defmt` features (mutually
-//! exclusive; `defmt` wins if both are set; neither = no logs).
+//! exclusive; enabling both is a compile error; neither = no logs). The
+//! macros come from `defmt-or-log`.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
-mod logging;
+mod error;
+mod frame;
 
-pub mod message;
-pub mod protocol;
+pub mod device;
 
-pub mod adapters;
-pub mod interfaces;
+// Re-export the transport crates so adapters don't need a direct dependency.
+pub use embedded_io;
+#[cfg(feature = "async")]
+pub use embedded_io_async;
 
 // Re-export embedded-can CAN types (Frame trait + ID types)
 pub use embedded_can::{ExtendedId, Frame, Id, StandardId};
 
-// Re-export our modules
-pub use message::CanMessage;
-pub use protocol::{ParsedFrameMeta, Protocol};
+// Re-export our types
+#[cfg(feature = "async")]
+pub use device::{AsyncDevice, AsyncReceiver, AsyncSender};
+pub use device::{BlockingDevice, Codec};
+pub use error::Error;
+pub use frame::CanFrame;

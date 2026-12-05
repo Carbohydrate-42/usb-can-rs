@@ -1,63 +1,114 @@
 # USB-CAN Rust Library
 
-A Rust library for USB-CAN adapter communication.
+A Rust library for USB-CAN adapter communication, built on
+[`embedded-can`](https://docs.rs/embedded-can),
+[`embedded-io`](https://docs.rs/embedded-io) and
+[`embedded-io-async`](https://docs.rs/embedded-io-async).
 
-Core is `no_std` compatible and allocation-free. CAN frame handling is based
-on [`embedded-can`](https://docs.rs/embedded-can): send APIs accept any
-`embedded_can::Frame` implementation, and received frames are returned as
-this crate's `CanMessage`, which implements the `Frame` trait.
+The core is `no_std` compatible and allocation-free. The crate is split into
+two layers:
 
-The wire protocol is abstracted behind the `protocol::Protocol` trait — the
-USB-CAN-A binary protocol (`protocol::waveshare_usb_can_a::WaveshareUsbCanA`)
-is one implementation of it.
+- **encoding** — `device::codec`: the `Codec` trait (configuration + frame
+  encoding, frame decoding) and the Waveshare USB-CAN-A implementation
+  (`WaveshareUsbCanA`, `Config`). Codecs do no I/O.
+- **transport** — `device::transport`: blocking, async, and split (separate
+  TX/RX halves) devices over `embedded-io` / `embedded-io-async`. Every
+  transport is generic over any `Codec`, so devices are not tied to a
+  particular firmware format.
+
+At the CAN boundary everything is `embedded_can`: sending accepts any
+`embedded_can::Frame`, receiving yields `CanFrame`, and the blocking `BlockingDevice`
+implements `embedded_can::blocking::Can`.
 
 # Layout
 
-- `protocol` — wire protocol abstraction:
-  - `protocol::Protocol`: the trait (settings frame, data frame build/parse)
-  - `protocol::waveshare_usb_can_a::WaveshareUsbCanA`: USB-CAN-A
-    implementation + its config (`Config`, `CanSpeed`, `CanMode`)
-- `adapters` — device backends that move frames to/from the adapter:
-  - `adapters::tokio_serial` (feature `tokio-serial`, std): async serial port
-    transport over a caller-opened `SerialStream` (`CanUsbSender::split`,
-    `CanUsbClient`)
-- `interfaces` — adaptors exposing foreign CAN ecosystem interfaces:
-  - `interfaces::zencan_tokio_serial` (feature `zencan`): adaptor for zencan's
-    `BusManager` (`ZenCanSender::split`, `ZenCanSender`, `ZenCanReceiver`)
+- `device::codec`
+  - `Codec` — wire format trait (encode config/frame, decode frames)
+  - `waveshare_usb_can_a` — Waveshare USB-CAN-A format + config
+    (`WaveshareUsbCanA`, `Config`, `CanSpeed`, `CanMode`)
+- `device::transport`
+  - `BlockingDevice` — blocking device (`embedded_io::Read + Write`)
+  - `AsyncDevice` (feature `async`) — async device
+    (`embedded_io_async::Read + Write`)
+  - `AsyncSender` / `AsyncReceiver` (feature `async`) — write and read halves,
+    for transports you split yourself
+- `CanFrame` — owned frame type returned by devices
+
+`embedded_io` and `embedded_io_async` are re-exported, so transport adapters
+need no extra dependencies. Ready-made bridges for tokio, futures and `std`
+live in [`embedded-io-adapters`].
 
 # Features
 
-- `std` (default): enables `std` support
-- `log` / `defmt`: logging backend — pick exactly one (mutually exclusive);
-  with neither, all log statements compile to no-ops
-- `tokio-serial`, `zencan`: see layout above
+- `std` (default): `std` support; enables `Error::Io` / `std::io::Error`
+  conversion. The devices themselves are `no_std` compatible
+- `async`: async device types over `embedded-io-async`
+- `log` / `defmt`: logging backend — pick at most one (enabling both is a
+  compile error); with neither, all log statements compile to no-ops. Macros
+  come from `defmt-or-log`.
 
 # how to use
 
 ```toml
-# std + tokio-serial transport
-usb-can-a-rs = { git = "https://github.com/Carbohydrate-42/usb-can-rs", features = ["tokio-serial", "log"] }
-
-# zencan adapter
-usb-can-a-rs = { git = "https://github.com/Carbohydrate-42/usb-can-rs", features = ["zencan", "log"] }
+usb-can-rs = { git = "https://github.com/Carbohydrate-42/usb-can-rs", features = ["async", "log"] }
 ```
+
+Blocking transport. `serial` is any type implementing
+`embedded_io::Read + Write` whose error converts into `usb_can::Error`
+(`std::io::Error` does with the default `std` feature):
 
 ```rust
-use usb_can::protocol::waveshare_usb_can_a::{Config, WaveshareUsbCanA};
+use usb_can::device::codec::waveshare_usb_can_a::{Config, WaveshareUsbCanA};
+use usb_can::device::transport::BlockingDevice;
 
-// The serial port is opened by the caller; protocol is chosen explicitly
-let serial = tokio_serial::new("COM4", 2_000_000).open_native_async()?;
-let (tx, rx) = usb_can::adapters::tokio_serial::CanUsbSender::split(
-    serial, WaveshareUsbCanA, &Config::default(), false,
-).await?;
+let mut dev = BlockingDevice::new(serial, WaveshareUsbCanA, &Config::default())?;
+dev.send(&frame)?;
+let msg = dev.recv()?;
 ```
+
+Through the official `embedded-can` trait:
+
+```rust
+use embedded_can::blocking::Can;
+
+Can::transmit(&mut dev, &frame)?;
+let frame = Can::receive(&mut dev)?;
+```
+
+Async transport (feature `async`). [`embedded-io-adapters`] already bridges
+tokio (or futures/std) to `embedded-io-async`:
+
+```rust
+use embedded_io_adapters::tokio_1::FromTokio;
+use usb_can::device::codec::waveshare_usb_can_a::WaveshareUsbCanA;
+use usb_can::device::transport::AsyncDevice;
+
+let mut dev = AsyncDevice::open(FromTokio::new(serial), WaveshareUsbCanA, &config).await?;
+dev.send(&frame).await?;
+let msg = dev.recv().await?;
+```
+
+For concurrent TX/RX, split the transport with your runtime
+(`tokio::io::split`, ...) and build an `AsyncSender` / `AsyncReceiver`:
+
+```rust
+use usb_can::device::codec::waveshare_usb_can_a::WaveshareUsbCanA;
+use usb_can::device::transport::{AsyncReceiver, AsyncSender};
+
+let (read, write) = tokio::io::split(serial);
+let mut tx = AsyncSender::new(FromTokio::new(write), WaveshareUsbCanA);
+tx.send_config(&config).await?;
+let mut rx = AsyncReceiver::new(FromTokio::new(read), WaveshareUsbCanA);
+```
+
+[`embedded-io-adapters`]: https://docs.rs/embedded-io-adapters
 
 # examples
 
 ```sh
 # Require a real adapter on COM4
-cargo run --example tokio_serial_client --features tokio-serial,log
-cargo run --example tokio_serial_split --features tokio-serial,log
-cargo run --example tokio_serial_loopback_silent --features tokio-serial,log
-cargo run --example zencan_tokio_serial --features zencan,log
+cargo run --example tokio_serial_client --features async,log
+cargo run --example tokio_serial_split --features async,log
+cargo run --example tokio_serial_loopback_silent --features async,log
+cargo run --example tokio_serial_step_motor_ctrl --features async,log
 ```

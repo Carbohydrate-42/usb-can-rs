@@ -1,7 +1,10 @@
+use std::time::Duration;
 use tokio_serial::SerialPortBuilderExt;
-use usb_can::adapters::tokio_serial::CanUsbSender;
-use usb_can::protocol::waveshare_usb_can_a;
-use usb_can::{CanMessage, Frame, StandardId};
+use usb_can::device::codec::waveshare_usb_can_a::{self, WaveshareUsbCanA};
+use usb_can::device::{AsyncReceiver, AsyncSender};
+use usb_can::{CanFrame, Frame, StandardId};
+
+use embedded_io_adapters::tokio_1::FromTokio;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -21,31 +24,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    // Returns (sender, receiver) - same style as mpsc::channel!
-    let (tx, mut rx) = CanUsbSender::split(
-        serial,
-        waveshare_usb_can_a::WaveshareUsbCanA,
-        &config,
-    )
-    .await?;
+    // Split the transport into independent read/write halves (true full-duplex)
+    let (read, write) = tokio::io::split(serial);
 
-    // tx is Clone-able, supporting multiple producers
-    let tx2 = tx.clone();
+    let mut tx = AsyncSender::new(FromTokio::new(write), WaveshareUsbCanA);
+    tx.send_config(&config).await?;
 
-    // Producer task 1
+    let mut rx = AsyncReceiver::new(FromTokio::new(read), WaveshareUsbCanA);
+    // Give the adapter time to apply the settings before the first frame.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Producer task
     tokio::spawn(async move {
-        let frame = CanMessage::new(StandardId::new(0x123).unwrap(), &[0x11]).unwrap();
+        let frame = CanFrame::new(StandardId::new(0x123).unwrap(), &[0x11]).unwrap();
+        tx.send(&frame).await.unwrap();
+
+        let frame = CanFrame::new(StandardId::new(0x456).unwrap(), &[0x22]).unwrap();
         tx.send(&frame).await.unwrap();
     });
 
-    // Producer task 2
-    tokio::spawn(async move {
-        let frame = CanMessage::new(StandardId::new(0x456).unwrap(), &[0x22]).unwrap();
-        tx2.send(&frame).await.unwrap();
-    });
-
     // Consumer
-    while let Some(msg) = rx.recv().await {
+    while let Ok(msg) = rx.recv().await {
         println!("Received: {:?}", msg);
     }
 

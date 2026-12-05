@@ -1,61 +1,60 @@
 [package]
 name = "usb-can-rs"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 
 [dependencies]
 # Core CAN types (no_std compatible)
 embedded-can = "0.4"
+# Transport abstraction (blocking)
+embedded-io = "0.7"
+# Transport abstraction (async)
+embedded-io-async = { version = "0.7", optional = true }
 
-# Logging backends (pick one; `defmt` takes precedence if both are enabled)
+# Logging facade: forwards to `log` or `defmt` (or nothing) via features
+defmt-or-log = { version = "0.2", default-features = false }
+# The facade expands to `::log` / `::defmt`, so the chosen backend must be a
+# direct dependency of this crate.
 log = { version = "0.4", optional = true }
-defmt = { version = "0.3", optional = true }
-
-# std adapter: tokio-serial transport
-tokio = { version = "1", features = ["rt", "sync", "time", "io-util", "macros"], optional = true }
-tokio-serial = { version = "5.4", optional = true }
-
-# Extension adapter: zencan BusManager integration
-zencan-common = { version = "0.0.3", default-features = false, features = ["std"], optional = true }
+defmt = { version = "1", optional = true }
 
 [features]
 default = ["std"]
 std = []
-# Logging: choose at most one of `log` / `defmt`
-log = ["dep:log", "zencan-common?/log"]
-defmt = ["dep:defmt", "zencan-common?/defmt"]
-# std adapter over tokio-serial
-tokio-serial = ["std", "dep:tokio", "dep:tokio-serial"]
-# zencan adaptor (requires the tokio-serial transport)
-zencan = ["tokio-serial", "dep:zencan-common"]
+# Logging: choose at most one of `log` / `defmt` (both = compile error)
+log = ["dep:log", "defmt-or-log/log"]
+defmt = ["dep:defmt", "defmt-or-log/defmt"]
+# `AsyncDevice` / `AsyncSender` / `AsyncReceiver` over `embedded-io-async`
+async = ["dep:embedded-io-async"]
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "time",
+    "signal",
+    "io-util",
+    "sync",
+] }
+tokio-serial = "5.4"
+embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
 env_logger = "0.11"
 
 [[example]]
 name = "tokio_serial_client"
-required-features = ["tokio-serial", "log"]
+required-features = ["async", "log"]
 
 [[example]]
 name = "tokio_serial_split"
-required-features = ["tokio-serial", "log"]
+required-features = ["async", "log"]
 
 [[example]]
 name = "tokio_serial_loopback_silent"
-required-features = ["tokio-serial", "log"]
+required-features = ["async", "log"]
 
 [[example]]
 name = "tokio_serial_step_motor_ctrl"
-required-features = ["tokio-serial", "log"]
-
-[[example]]
-name = "zencan_tokio_serial"
-required-features = ["zencan", "log"]
-
-[[test]]
-name = "zencan_tokio_serial_test"
-required-features = ["zencan"]
+required-features = ["async", "log"]
 
 [lib]
 name = "usb_can"

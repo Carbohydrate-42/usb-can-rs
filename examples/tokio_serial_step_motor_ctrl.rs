@@ -1534,22 +1534,27 @@ mod tests {
 
 use std::time::Duration;
 use tokio_serial::SerialPortBuilderExt;
-use usb_can::adapters::tokio_serial::CanUsbSender;
-use usb_can::protocol::waveshare_usb_can_a::{self, CanSpeed, WaveshareUsbCanA};
-use usb_can::{CanMessage, ExtendedId, Frame, Id};
+use usb_can::device::codec::waveshare_usb_can_a::{self, CanSpeed, WaveshareUsbCanA};
+use usb_can::device::{AsyncReceiver, AsyncSender};
+use usb_can::{CanFrame as UsbCanFrame, ExtendedId, Frame, Id};
+
+use embedded_io_adapters::tokio_1::FromTokio;
+
+/// tokio-serial 的写半边，经示例适配器接入 `embedded-io-async`
+type SerialWriter = FromTokio<tokio::io::WriteHalf<tokio_serial::SerialStream>>;
 
 /// 电机地址（出厂默认为 1）
 const MOTOR_ADDR: u8 = 1;
 
 /// 基于 tokio-serial split 模式的电机 CAN 发送端
 struct MotorCan {
-    tx: CanUsbSender,
+    tx: AsyncSender<WaveshareUsbCanA, SerialWriter>,
 }
 
 impl AsyncCanTx for MotorCan {
     async fn send_frame(&mut self, ext_id: u32, data: &[u8]) {
         let id = ExtendedId::new(ext_id).expect("ext_id 超出 29 位范围");
-        let msg = CanMessage::new(Id::Extended(id), data).expect("data 长度不超过 8");
+        let msg = UsbCanFrame::new(Id::Extended(id), data).expect("data 长度不超过 8");
         self.tx.send(&msg).await.expect("CAN 发送通道已关闭");
     }
 }
@@ -1616,13 +1621,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    let (tx, rx) = CanUsbSender::split(serial, WaveshareUsbCanA, &config).await?;
+    let (read, write) = tokio::io::split(serial);
+
+    let mut tx = AsyncSender::new(FromTokio::new(write), WaveshareUsbCanA);
+    tx.send_config(&config).await?;
+    // 等待适配器应用设置后再发第一帧
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
     let mut can = MotorCan { tx };
 
-    // 只发不收：电机的应答帧由后台任务收掉并丢弃，避免接收通道积压
+    // 只发不收：电机的应答帧由后台任务收掉并丢弃，避免接收缓冲积压
     tokio::spawn(async move {
-        let mut rx = rx;
-        while rx.recv().await.is_some() {}
+        let mut rx = AsyncReceiver::new(FromTokio::new(read), WaveshareUsbCanA);
+        while rx.recv().await.is_ok() {}
     });
 
     // 跑功能展示

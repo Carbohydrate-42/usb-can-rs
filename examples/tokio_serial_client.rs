@@ -1,8 +1,11 @@
 use std::time::Duration;
 use tokio_serial::SerialPortBuilderExt;
-use usb_can::adapters::tokio_serial::CanUsbClient;
-use usb_can::protocol::waveshare_usb_can_a;
-use usb_can::{CanMessage, Frame, StandardId};
+use usb_can::device::codec::waveshare_usb_can_a::{self, WaveshareUsbCanA};
+use usb_can::device::AsyncDevice;
+use usb_can::{CanFrame, Frame, StandardId};
+
+use embedded_io_adapters::tokio_1::FromTokio;
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("debug")).init();
@@ -21,16 +24,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    // Exclusive client
-    let mut client =
-        CanUsbClient::new(serial, waveshare_usb_can_a::WaveshareUsbCanA, config).await?;
+    // Async device (also sends the initial configuration frame)
+    let mut dev = AsyncDevice::open(FromTokio::new(serial), WaveshareUsbCanA, &config).await?;
+    // Give the adapter time to apply the settings before the first frame.
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Request-response pattern
-    let req = CanMessage::new(StandardId::new(0x123).unwrap(), &[0x01]).unwrap();
-    client.write(&req).await?;
+    let req = CanFrame::new(StandardId::new(0x123).unwrap(), &[0x01]).unwrap();
+    dev.send(&req).await?;
 
-    // Block waiting for the response (exclusive read)
-    let resp = client.read(Duration::from_secs(1)).await?;
+    // Wait for the response
+    let resp = tokio::time::timeout(Duration::from_secs(1), dev.recv()).await??;
     println!("Response: {:?}", resp);
 
     Ok(())

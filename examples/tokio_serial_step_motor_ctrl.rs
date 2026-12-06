@@ -16,20 +16,35 @@
 //! - 另有一套平行的 async 接口：[`AsyncCanTx`] / [`AsyncCanRx`] / [`AsyncCanBus`]，
 //!   供 embassy 等 async executor 场景使用（需要 Rust 1.75+）
 //!
+//! # 与 CANopen 的关系
+//!
+//! 这套协议**不是 CANopen**，而是跑在经典 CAN 帧上的厂商私有协议（ZDT X_V2）：
+//!
+//! - CANopen 用 11 位 COB-ID 编码功能（NMT / SYNC / PDO / SDO / Heartbeat），
+//!   并通过对象字典 + SDO/PDO 访问数据；这里用 29 位扩展 ID
+//!   `(电机地址 << 8) | 分包序号`，功能码放在 payload 首字节。
+//! - CANopen 有 NMT 状态机、心跳、LSS 等机制；这里都没有，
+//!   只有厂商自定义的功能码（`0xF3` 使能、`0xF6` 速度、`0xFD` 位置、
+//!   `0x24..=0x43` 参数读取等）。
+//! - 逻辑帧末尾的 `0x6B` 是固定校验字节，不是 CRC，也不是任何 CANopen 字段。
+//!
+//! 因此不能直接套用 zencan 等 CANopen 协议栈；真正的 CANopen 示例见
+//! `examples/zencan_master.rs` / `examples/zencan_slave.rs`。
+//!
 //! # 示例
 //!
 //! ```ignore
 //! // 单条命令：拼帧 + 发送
-//! can.send_cmd(en_control(1, true, false).as_bytes());
+//! can.send_cmd(CommandBuilder::en_control(1, true, false).as_bytes());
 //!
 //! // 查询应答
-//! if let Some(resp) = can.write_read(read_sys_params(1, SysParams::Vel).as_bytes(), 1000) {
+//! if let Some(resp) = can.write_read(CommandBuilder::read_sys_params(1, SysParams::Vel).as_bytes(), 1000) {
 //!     // resp.data[..resp.len]
 //! }
 //!
 //! // 多电机事务：载入多条子命令，一次性提交
 //! let mut t = Transaction::begin();
-//! t.load(en_control(1, true, false)).load(en_control(2, true, false));
+//! t.load(CommandBuilder::en_control(1, true, false)).load(CommandBuilder::en_control(2, true, false));
 //! if let Some(batch) = t.commit(0) {
 //!     can.send_cmd(batch.as_bytes());
 //! }
@@ -1024,13 +1039,58 @@ impl SysParams {
 
 /// 一帧接收到的 CAN 扩展帧
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CanFrame {
+pub struct RxFrame {
     /// 29 位扩展帧 ID（电机地址 = `ext_id >> 8`，分包序号 = `ext_id & 0xFF`）
     pub ext_id: u32,
     /// 帧数据
     pub data: [u8; 8],
     /// 数据长度（DLC）
     pub len: usize,
+}
+
+/// 把逻辑帧拆成 CAN 物理帧的迭代器（原 C 版本 `can_SendCmd` 的拆包规则）。
+///
+/// - 扩展帧 ID：`(地址 << 8) | 分包序号`
+/// - 每帧 payload：功能码 + 最多 7 字节数据
+struct Fragments<'a> {
+    cmd: &'a [u8],
+    offset: usize,
+    packet: u32,
+}
+
+impl<'a> Fragments<'a> {
+    fn new(cmd: &'a [u8]) -> Self {
+        Self {
+            cmd,
+            offset: 0,
+            packet: 0,
+        }
+    }
+}
+
+impl Iterator for Fragments<'_> {
+    type Item = (u32, [u8; 8], usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // 少于 2 字节（无地址/功能码）不是合法命令
+        if self.cmd.len() < 2 {
+            return None;
+        }
+        let data = &self.cmd[2..];
+        if self.offset >= data.len() {
+            return None;
+        }
+
+        let n = (data.len() - self.offset).min(7);
+        let mut frame = [0u8; 8];
+        frame[0] = self.cmd[1]; // 功能码
+        frame[1..1 + n].copy_from_slice(&data[self.offset..self.offset + n]);
+
+        let ext_id = ((self.cmd[0] as u32) << 8) | self.packet;
+        self.offset += n;
+        self.packet += 1;
+        Some((ext_id, frame, 1 + n))
+    }
 }
 
 /// CAN 发送端抽象（由具体平台的 CAN 外设实现，替代 C 的 `can_SendCmd` 发送路径）
@@ -1053,28 +1113,8 @@ pub trait CanTx {
     /// - 每帧数据：第 1 字节为功能码 `cmd[1]`，之后最多 7 字节数据
     /// - 命令超过 8 字节时分多包发送（每包 DLC ≤ 8）
     fn send_cmd(&mut self, cmd: &[u8]) {
-        // 少于 2 字节（无地址/功能码）不是合法命令，直接忽略
-        if cmd.len() < 2 {
-            return;
-        }
-
-        // 除去ID地址和功能码后的数据长度
-        let data_len = cmd.len() - 2;
-        let mut i = 0;
-        let mut pack_num = 0u32;
-
-        // 大于8字节命令分包发送，每包数据最多发送8个字节
-        while i < data_len {
-            let k = (data_len - i).min(7);
-
-            let ext_id = ((cmd[0] as u32) << 8) | pack_num;
-            let mut frame = [0u8; 8];
-            frame[0] = cmd[1]; // 功能码
-            frame[1..1 + k].copy_from_slice(&cmd[2 + i..2 + i + k]);
-            self.send_frame(ext_id, &frame[..1 + k]);
-
-            i += k;
-            pack_num += 1;
+        for (ext_id, frame, len) in Fragments::new(cmd) {
+            self.send_frame(ext_id, &frame[..len]);
         }
     }
 }
@@ -1107,7 +1147,7 @@ pub trait CanBus: CanTx + CanRx {
     /// 注意：只返回一帧，长应答（如读取系统状态参数）的多包重组需自行
     /// 继续调 `try_receive_frame` 按分包序号（`ext_id & 0xFF`）拼接；
     /// 应答 payload 的解析（功能码回显、数值大端等）也留给调用方。
-    fn write_read(&mut self, cmd: &[u8], poll_limit: u32) -> Option<CanFrame> {
+    fn write_read(&mut self, cmd: &[u8], poll_limit: u32) -> Option<RxFrame> {
         if cmd.is_empty() {
             return None;
         }
@@ -1122,7 +1162,7 @@ pub trait CanBus: CanTx + CanRx {
                     let len = data.len().min(8);
                     let mut frame_data = [0u8; 8];
                     frame_data[..len].copy_from_slice(&data[..len]);
-                    return Some(CanFrame {
+                    return Some(RxFrame {
                         ext_id,
                         data: frame_data,
                         len,
@@ -1172,28 +1212,8 @@ pub trait AsyncCanTx {
 
     /// 发送一条完整命令帧（默认实现），拆包规则与 [`CanTx::send_cmd`] 相同
     async fn send_cmd(&mut self, cmd: &[u8]) {
-        // 少于 2 字节（无地址/功能码）不是合法命令，直接忽略
-        if cmd.len() < 2 {
-            return;
-        }
-
-        // 除去ID地址和功能码后的数据长度
-        let data_len = cmd.len() - 2;
-        let mut i = 0;
-        let mut pack_num = 0u32;
-
-        // 大于8字节命令分包发送，每包数据最多发送8个字节
-        while i < data_len {
-            let k = (data_len - i).min(7);
-
-            let ext_id = ((cmd[0] as u32) << 8) | pack_num;
-            let mut frame = [0u8; 8];
-            frame[0] = cmd[1]; // 功能码
-            frame[1..1 + k].copy_from_slice(&cmd[2 + i..2 + i + k]);
-            self.send_frame(ext_id, &frame[..1 + k]).await;
-
-            i += k;
-            pack_num += 1;
+        for (ext_id, frame, len) in Fragments::new(cmd) {
+            self.send_frame(ext_id, &frame[..len]).await;
         }
     }
 }
@@ -1203,8 +1223,8 @@ pub trait AsyncCanTx {
 pub trait AsyncCanRx {
     /// 等待并接收一帧 CAN 扩展帧（必须实现）
     ///
-    /// 电机应答帧的地址为 `CanFrame::ext_id >> 8`
-    async fn receive_frame(&mut self) -> CanFrame;
+    /// 电机应答帧的地址为 `RxFrame::ext_id >> 8`
+    async fn receive_frame(&mut self) -> RxFrame;
 }
 
 /// 同时具备收发能力的 async CAN 总线（客户端-服务器模式需要）
@@ -1221,7 +1241,7 @@ pub trait AsyncCanBus: AsyncCanTx + AsyncCanRx {
     /// （如 `embassy_time::with_timeout`、`tokio::time::timeout`）。
     ///
     /// 注意：只返回一帧，长应答的多包重组和 payload 解析留给调用方。
-    async fn write_read(&mut self, cmd: &[u8]) -> Option<CanFrame> {
+    async fn write_read(&mut self, cmd: &[u8]) -> Option<RxFrame> {
         if cmd.is_empty() {
             return None;
         }
@@ -1252,7 +1272,7 @@ impl AsyncCanTx for UnimplementedAsyncCan {
 }
 
 impl AsyncCanRx for UnimplementedAsyncCan {
-    async fn receive_frame(&mut self) -> CanFrame {
+    async fn receive_frame(&mut self) -> RxFrame {
         unimplemented!("接收尚未移植，请为具体平台实现 AsyncCanRx trait")
     }
 }
@@ -1325,13 +1345,16 @@ mod tests {
 
     #[test]
     fn build_trig_encoder_cal() {
-        assert_eq!(trig_encoder_cal(0x01).as_bytes(), &[0x01, 0x06, 0x45, 0x6B]);
+        assert_eq!(
+            CommandBuilder::trig_encoder_cal(0x01).as_bytes(),
+            &[0x01, 0x06, 0x45, 0x6B]
+        );
     }
 
     #[test]
     fn build_en_control() {
         assert_eq!(
-            en_control(0x01, true, false).as_bytes(),
+            CommandBuilder::en_control(0x01, true, false).as_bytes(),
             &[0x01, 0xF3, 0xAB, 0x01, 0x00, 0x6B]
         );
     }
@@ -1340,7 +1363,7 @@ mod tests {
     fn build_vel_control() {
         // vel = 120.5 RPM，放大10倍 -> 1205 = 0x04B5
         assert_eq!(
-            vel_control(0x01, 0, 100, 120.5, false).as_bytes(),
+            CommandBuilder::vel_control(0x01, 0, 100, 120.5, false).as_bytes(),
             &[0x01, 0xF6, 0x00, 0x00, 0x64, 0x04, 0xB5, 0x00, 0x6B]
         );
     }
@@ -1349,7 +1372,8 @@ mod tests {
     fn build_bypass_pos_lv_lc_control() {
         // vel = 100.0 -> 1000 = 0x03E8；pos = 36.0 -> 360 = 0x00000168；max_cur = 2000 = 0x07D0
         assert_eq!(
-            bypass_pos_lv_lc_control(0x01, 0, 100.0, 36.0, 0, false, 2000).as_bytes(),
+            CommandBuilder::bypass_pos_lv_lc_control(0x01, 0, 100.0, 36.0, 0, false, 2000)
+                .as_bytes(),
             &[0x01, 0xCB, 0x00, 0x03, 0xE8, 0x00, 0x00, 0x01, 0x68, 0x00, 0x00, 0x07, 0xD0, 0x6B]
         );
     }
@@ -1357,12 +1381,12 @@ mod tests {
     #[test]
     fn build_read_sys_params() {
         assert_eq!(
-            read_sys_params(0x01, SysParams::Vel).as_bytes(),
+            CommandBuilder::read_sys_params(0x01, SysParams::Vel).as_bytes(),
             &[0x01, 0x35, 0x6B]
         );
         // Sys 需要多补一个辅助码 0x7A
         assert_eq!(
-            read_sys_params(0x01, SysParams::Sys).as_bytes(),
+            CommandBuilder::read_sys_params(0x01, SysParams::Sys).as_bytes(),
             &[0x01, 0x43, 0x7A, 0x6B]
         );
     }
@@ -1373,7 +1397,8 @@ mod tests {
         // 数据 12 字节 > 7，拆两包发送
         CanTx::send_cmd(
             &mut can,
-            bypass_pos_lv_lc_control(0x01, 0, 100.0, 36.0, 0, false, 2000).as_bytes(),
+            CommandBuilder::bypass_pos_lv_lc_control(0x01, 0, 100.0, 36.0, 0, false, 2000)
+                .as_bytes(),
         );
         assert_eq!(can.n, 2);
         assert_eq!(
@@ -1392,7 +1417,8 @@ mod tests {
     #[test]
     fn transaction_commit() {
         let mut t = Transaction::begin();
-        t.load(trig_encoder_cal(0x01)).load(stop_now(0x02, false));
+        t.load(CommandBuilder::trig_encoder_cal(0x01))
+            .load(CommandBuilder::stop_now(0x02, false));
         let batch = t.commit(0x00).unwrap();
         assert_eq!(
             batch.as_bytes(),
@@ -1417,7 +1443,7 @@ mod tests {
         can.push_rx(0x0200, &[0x35, 0x00, 0x64]); // addr = 2
         can.push_rx(0x0100, &[0x35, 0x04, 0xB5]); // addr = 1，目标应答
 
-        let cmd = read_sys_params(0x01, SysParams::Vel);
+        let cmd = CommandBuilder::read_sys_params(0x01, SysParams::Vel);
         let resp = CanBus::write_read(&mut can, cmd.as_bytes(), 16).unwrap();
         assert_eq!(resp.ext_id, 0x0100);
         assert_eq!(&resp.data[..resp.len], &[0x35, 0x04, 0xB5]);
@@ -1431,7 +1457,7 @@ mod tests {
         // 队列里只有无关帧，轮询耗尽后应返回 None
         can.push_rx(0x0200, &[0x35, 0x00]);
 
-        let cmd = read_sys_params(0x01, SysParams::Vel);
+        let cmd = CommandBuilder::read_sys_params(0x01, SysParams::Vel);
         assert_eq!(CanBus::write_read(&mut can, cmd.as_bytes(), 8), None);
     }
 
@@ -1468,12 +1494,12 @@ mod tests {
     }
 
     impl AsyncCanRx for MockCan {
-        async fn receive_frame(&mut self) -> CanFrame {
+        async fn receive_frame(&mut self) -> RxFrame {
             let (ext_id, data) = CanRx::try_receive_frame(self).expect("测试应预置接收帧");
             let len = data.len();
             let mut frame_data = [0u8; 8];
             frame_data[..len].copy_from_slice(data);
-            CanFrame {
+            RxFrame {
                 ext_id,
                 data: frame_data,
                 len,
@@ -1484,7 +1510,7 @@ mod tests {
     #[test]
     fn async_send_cmd_splits_long_command() {
         let mut can = MockCan::default();
-        let cmd = bypass_pos_lv_lc_control(0x01, 0, 100.0, 36.0, 0, false, 2000);
+        let cmd = CommandBuilder::bypass_pos_lv_lc_control(0x01, 0, 100.0, 36.0, 0, false, 2000);
         block_on(AsyncCanTx::send_cmd(&mut can, cmd.as_bytes()));
         assert_eq!(can.n, 2);
         assert_eq!(
@@ -1507,7 +1533,7 @@ mod tests {
         can.push_rx(0x0200, &[0x35, 0x00, 0x64]); // addr = 2
         can.push_rx(0x0100, &[0x35, 0x04, 0xB5]); // addr = 1，目标应答
 
-        let cmd = read_sys_params(0x01, SysParams::Vel);
+        let cmd = CommandBuilder::read_sys_params(0x01, SysParams::Vel);
         let resp = block_on(AsyncCanBus::write_read(&mut can, cmd.as_bytes())).unwrap();
         assert_eq!(resp.ext_id, 0x0100);
         assert_eq!(&resp.data[..resp.len], &[0x35, 0x04, 0xB5]);
@@ -1529,21 +1555,18 @@ mod tests {
 *** 4. 多电机事务（Transaction）打包发送：立即停止 + 位置清零
 *** 5. 停止并关闭使能
 ***
-*** 需要 COM4 上接着 USB-CAN-A，总线上挂着地址为 1 的电机。
+*** 串口和电机地址通过 `--port` / `--motor` 指定（默认 COM4 / 1）。
 **********************************************************/
 
 use std::time::Duration;
 use usb_can::codec::waveshare_usb_can_a::{self, CanSpeed, WaveshareUsbCanA};
 use usb_can::transport::{AsyncReceiver, AsyncSender};
-use usb_can::{CanFrame as UsbCanFrame, ExtendedId, Frame, Id};
+use usb_can::{CanFrame, ExtendedId, Frame, Id};
 
 use embedded_io_adapters::tokio_1::FromTokio;
 
 /// tokio-serial 的写半边，经示例适配器接入 `embedded-io-async`
 type SerialWriter = FromTokio<tokio::io::WriteHalf<tokio_serial::SerialStream>>;
-
-/// 电机地址（出厂默认为 1）
-const MOTOR_ADDR: u8 = 1;
 
 /// 基于 tokio-serial split 模式的电机 CAN 发送端
 struct MotorCan {
@@ -1553,28 +1576,28 @@ struct MotorCan {
 impl AsyncCanTx for MotorCan {
     async fn send_frame(&mut self, ext_id: u32, data: &[u8]) {
         let id = ExtendedId::new(ext_id).expect("ext_id 超出 29 位范围");
-        let msg = UsbCanFrame::new(Id::Extended(id), data).expect("data 长度不超过 8");
+        let msg = CanFrame::new(Id::Extended(id), data).expect("data 长度不超过 8");
         self.tx.send(&msg).await.expect("CAN 发送通道已关闭");
     }
 }
 
 /// 功能展示主流程（只发不收，每步之间用固定延时等待动作完成）
-async fn run_demo(can: &mut MotorCan) {
+async fn run_demo(can: &mut MotorCan, addr: u8) {
     // 1. 解除堵转保护（若之前触发过，否则运动命令会被拒绝），然后使能电机
     println!("== 1. 使能电机 ==");
-    can.send_cmd(CommandBuilder::reset_clog_pro(MOTOR_ADDR).as_bytes())
+    can.send_cmd(CommandBuilder::reset_clog_pro(addr).as_bytes())
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    can.send_cmd(CommandBuilder::en_control(MOTOR_ADDR, true, false).as_bytes())
+    can.send_cmd(CommandBuilder::en_control(addr, true, false).as_bytes())
         .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // 2. 速度模式：CW 方向，加速度 500 RPM/s，目标转速 300 RPM，运行 3 秒
     println!("== 2. 速度模式：CW 300 RPM，运行 3 秒 ==");
-    can.send_cmd(CommandBuilder::vel_control(MOTOR_ADDR, 0, 500, 300.0, false).as_bytes())
+    can.send_cmd(CommandBuilder::vel_control(addr, 0, 500, 300.0, false).as_bytes())
         .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    can.send_cmd(CommandBuilder::stop_now(MOTOR_ADDR, false).as_bytes())
+    can.send_cmd(CommandBuilder::stop_now(addr, false).as_bytes())
         .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
@@ -1584,8 +1607,7 @@ async fn run_demo(can: &mut MotorCan) {
     for (dir, name) in [(0u8, "CW"), (1u8, "CCW")] {
         println!("  {name}: 相对当前位置转 360°");
         can.send_cmd(
-            CommandBuilder::bypass_pos_lv_control(MOTOR_ADDR, dir, 150.0, 360.0, 2, false)
-                .as_bytes(),
+            CommandBuilder::bypass_pos_lv_control(addr, dir, 150.0, 360.0, 2, false).as_bytes(),
         )
         .await;
         tokio::time::sleep(Duration::from_secs(4)).await;
@@ -1594,8 +1616,8 @@ async fn run_demo(can: &mut MotorCan) {
     // 4. 多电机事务演示：把「立即停止 + 当前位置清零」打包成一帧 0xAA 命令发送
     println!("== 4. 事务打包：立即停止 + 位置清零 ==");
     let mut t = Transaction::begin();
-    t.load(CommandBuilder::stop_now(MOTOR_ADDR, false))
-        .load(CommandBuilder::reset_cur_pos_to_zero(MOTOR_ADDR));
+    t.load(CommandBuilder::stop_now(addr, false))
+        .load(CommandBuilder::reset_cur_pos_to_zero(addr));
     if let Some(batch) = t.commit(0) {
         can.send_cmd(batch.as_bytes()).await;
     }
@@ -1608,10 +1630,14 @@ use common::SerialArgs;
 use clap::Parser as _;
 
 #[derive(clap::Parser)]
-#[command(about = "STEP motor demo (send-only)")]
+#[command(about = "ZDT X_V2 step motor demo (send-only; vendor protocol, not CANopen)")]
 struct Args {
     #[command(flatten)]
     serial: SerialArgs,
+
+    /// Motor CAN address
+    #[arg(short, long, default_value_t = 1)]
+    motor: u8,
 }
 
 #[tokio::main]
@@ -1645,12 +1671,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // 跑功能展示
-    run_demo(&mut can).await;
+    run_demo(&mut can, args.motor).await;
 
     // 5. 停止并关闭使能
-    can.send_cmd(CommandBuilder::stop_now(MOTOR_ADDR, false).as_bytes())
+    can.send_cmd(CommandBuilder::stop_now(args.motor, false).as_bytes())
         .await;
-    can.send_cmd(CommandBuilder::en_control(MOTOR_ADDR, false, false).as_bytes())
+    can.send_cmd(CommandBuilder::en_control(args.motor, false, false).as_bytes())
         .await;
     println!("== 5. 电机已停止并下电 ==");
 

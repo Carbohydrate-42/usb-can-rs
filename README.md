@@ -130,3 +130,8 @@ cargo run --example zencan_slave --features async,log,zencan-example -- --port C
 
 All examples use clap for command-line options; run them with `--help` to see
 the available flags (port, baud rate, ...).
+
+Note: `tokio_serial_step_motor_ctrl` speaks the vendor's **ZDT X_V2**
+protocol over 29-bit extended CAN frames. It looks CANopen-ish (node address
++ function code + segmentation) but is a proprietary protocol, **not**
+CANopen; use the zencan examples above for real CANopen.

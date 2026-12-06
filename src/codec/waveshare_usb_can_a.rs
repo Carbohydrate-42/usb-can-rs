@@ -128,14 +128,14 @@ pub enum CanMode {
     /// Normal mode: transmit and receive on the bus. Requires at least one
     /// other working CAN node on the bus to ACK transmitted frames.
     Normal = 0x00,
-    /// Silent mode: receive-only bus monitoring. Never drives the bus
-    /// (not even ACK bits), so it cannot disturb the network being observed.
-    Silent = 0x01,
     /// Loopback mode: transmitted frames are fed back internally to the
     /// receiver, but the TX pin still drives the bus and frames still need
     /// a bus partner's ACK. NOT suitable for standalone self-tests without
     /// a CAN bus; use [`CanMode::LoopbackSilent`] for that.
-    Loopback = 0x02,
+    Loopback = 0x01,
+    /// Silent mode: receive-only bus monitoring. Never drives the bus
+    /// (not even ACK bits), so it cannot disturb the network being observed.
+    Silent = 0x02,
     /// Loopback + silent mode ("hot self-test"): internal self-reception
     /// without touching the bus - no ACK, termination resistor, or bus
     /// partner needed. Use this to verify TX/RX paths on a single adapter.

@@ -1,9 +1,13 @@
 //! Loopback test: the adapter is put into `CanMode::LoopbackSilent`, so every
-//! frame it sends is received back by itself without touching the CAN bus.
-//! TX and RX paths can be verified on a single device, without a CAN bus
-//! partner (pure loopback mode still expects a bus partner for ACK).
+//! frame it sends is echoed back internally without driving the CAN bus.
+//! This verifies the TX and RX paths on a single adapter, with no bus partner.
 //!
-//! Requires a real adapter on COM4.
+//! The vendor's reference Linux tool only ever configures `CanMode::Normal`
+//! and never exercises the loopback/silent modes. Some CH340 clones therefore
+//! ignore those mode bits; if this times out while the port is free, verify
+//! the adapter against a second CAN node in `Normal` mode.
+//!
+//! Pass the serial port with `--port` (default `COM4`).
 
 use std::time::Duration;
 use usb_can::codec::waveshare_usb_can_a::{self, WaveshareUsbCanA};
@@ -36,6 +40,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = waveshare_usb_can_a::Config {
         can_speed: waveshare_usb_can_a::CanSpeed::Bps1000000,
         can_mode: waveshare_usb_can_a::CanMode::LoopbackSilent,
+        // Avoid endless retransmission if the firmware still waits for an ACK.
+        auto_retransmit: false,
         ..Default::default()
     };
 
@@ -47,8 +53,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dev.send(&req).await?;
     println!("Sent:     {:?}", req);
 
-    // The looped-back frame should come right back
-    let resp = tokio::time::timeout(Duration::from_secs(1), dev.recv()).await??;
+    // The looped-back frame should come right back.
+    let resp = tokio::time::timeout(Duration::from_secs(1), dev.recv())
+        .await
+        .map_err(|_| {
+            "no frame received: the adapter did not echo the frame. This \
+             firmware/clone likely ignores the loopback/silent mode bits; \
+             verify it in Normal mode with a second CAN node"
+        })??;
     println!("Loopback: {:?}", resp);
 
     assert_eq!(resp.id(), req.id());
